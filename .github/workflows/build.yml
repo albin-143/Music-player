@@ -138,6 +138,7 @@ jobs:
           import androidx.media3.common.MediaItem
           import androidx.media3.common.MediaMetadata
           import androidx.media3.common.Player
+          import androidx.media3.common.Timeline
           import androidx.media3.session.MediaController
           import androidx.media3.session.SessionToken
           import java.io.File
@@ -165,6 +166,7 @@ jobs:
               private lateinit var header: TextView
               private lateinit var nowText: TextView
               private lateinit var timeText: TextView
+              private lateinit var queueText: TextView
               private lateinit var seek: SeekBar
               private lateinit var btnPlay: Button
               private val tabs = ArrayList<Button>()
@@ -183,6 +185,7 @@ jobs:
               private val playerListener = object : Player.Listener {
                   override fun onIsPlayingChanged(isPlaying: Boolean) { updateNow(); adapter.notifyDataSetChanged() }
                   override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) { updateNow(); adapter.notifyDataSetChanged() }
+                  override fun onTimelineChanged(timeline: Timeline, reason: Int) { updateNow() }
               }
 
               private val ticker = object : Runnable {
@@ -347,7 +350,15 @@ jobs:
                       text = "⋮"; textSize = 24f; typeface = Typeface.DEFAULT_BOLD
                       setOnClickListener { showMenu(it) }
                   })
-                  panel.addView(topRow); panel.addView(seek); panel.addView(timeText); panel.addView(controls)
+                  queueText = TextView(this).apply {
+                      textSize = 14f; typeface = Typeface.DEFAULT_BOLD; setTextColor(PRIMARY)
+                      setPadding(dp(4), dp(8), dp(12), dp(8))
+                      setOnClickListener { showQueue() }
+                  }
+                  val timeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                  timeRow.addView(queueText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  timeRow.addView(timeText, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  panel.addView(topRow); panel.addView(seek); panel.addView(timeRow); panel.addView(controls)
                   root.addView(panel)
                   setContentView(root)
               }
@@ -356,6 +367,30 @@ jobs:
                   val p = PlayerHolder.p
                   nowText.text = p.mediaMetadata.title?.toString() ?: "Nothing playing"
                   btnPlay.text = if (p.isPlaying) "⏸" else "▶"
+                  queueText.text = if (p.mediaItemCount > 0) "☰  ${p.mediaItemCount} songs" else ""
+              }
+
+              private fun showQueue() {
+                  val p = PlayerHolder.p
+                  if (p.mediaItemCount == 0) return
+                  val names = Array(p.mediaItemCount) { i ->
+                      "${i + 1}.  " + (p.getMediaItemAt(i).mediaMetadata.title?.toString() ?: "Song")
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("Play list (${p.mediaItemCount} songs)")
+                      .setSingleChoiceItems(names, p.currentMediaItemIndex) { d, which ->
+                          p.seekTo(which, 0L); p.play(); d.dismiss()
+                      }
+                      .setNegativeButton("Close", null)
+                      .show()
+              }
+
+              private fun confirmDelete(s: Song) {
+                  AlertDialog.Builder(this)
+                      .setTitle("Delete?")
+                      .setMessage("'${s.title}' phone la irundhu permanent ah delete aagum.")
+                      .setPositiveButton("Delete") { _, _ -> doDelete(s) }
+                      .setNegativeButton("Cancel", null).show()
               }
 
               private fun shorten(t: String): String {
@@ -369,6 +404,7 @@ jobs:
                   val p = PlayerHolder.p
                   val m = PopupMenu(this, anchor)
                   m.menu.add(0, 1, 0, "✂  Edit / Set ringtone (indha song)")
+                  m.menu.add(0, 5, 0, "🗑  Delete (indha song)")
                   m.menu.add(0, 2, 0, "🔀  Shuffle: " + if (p.shuffleModeEnabled) "ON" else "OFF")
                   m.menu.add(0, 3, 0, "🔁  Repeat: " + when (p.repeatMode) {
                       Player.REPEAT_MODE_OFF -> "OFF"
@@ -382,6 +418,10 @@ jobs:
                               val cur = p.currentMediaItem?.mediaId?.let { id -> byPath[id] }
                               if (cur == null) toast("Mudhalla oru song play pannunga")
                               else ringtoneEditor(cur, (p.currentPosition / 1000).toInt())
+                          }
+                          5 -> {
+                              val cur = p.currentMediaItem?.mediaId?.let { id -> byPath[id] }
+                              if (cur == null) toast("Mudhalla oru song play pannunga") else confirmDelete(cur)
                           }
                           2 -> { p.shuffleModeEnabled = !p.shuffleModeEnabled; toast("Shuffle " + if (p.shuffleModeEnabled) "ON" else "OFF") }
                           3 -> {
@@ -529,11 +569,7 @@ jobs:
                           0 -> play(listOf(s), 0)
                           1 -> addToPlaylist(s)
                           2 -> ringtoneEditor(s)
-                          3 -> AlertDialog.Builder(this)
-                              .setTitle("Delete?")
-                              .setMessage("'${s.title}' phone la irundhu permanent ah delete aagum.")
-                              .setPositiveButton("Delete") { _, _ -> doDelete(s) }
-                              .setNegativeButton("Cancel", null).show()
+                          3 -> confirmDelete(s)
                           4 -> { playlists.remove(curPlaylist, s.path); refresh() }
                       }
                   }.show()
