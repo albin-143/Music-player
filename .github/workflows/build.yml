@@ -155,7 +155,8 @@ jobs:
               private var byPath: Map<String, Song> = emptyMap()
               private lateinit var playlists: Playlists
 
-              private var mode = 0 // 0 songs, 1 folders, 2 playlists, 3 playlist detail
+              private var mode = 0 // 0 songs, 1 folders, 2 playlists, 3 playlist detail, 4 now-playing queue
+              private var prevMode = 0
               private var root = "/storage"
               private var curDir = "/storage"
               private var curPlaylist = ""
@@ -373,16 +374,11 @@ jobs:
               private fun showQueue() {
                   val p = PlayerHolder.p
                   if (p.mediaItemCount == 0) return
-                  val names = Array(p.mediaItemCount) { i ->
-                      "${i + 1}.  " + (p.getMediaItemAt(i).mediaMetadata.title?.toString() ?: "Song")
-                  }
-                  AlertDialog.Builder(this)
-                      .setTitle("Play list (${p.mediaItemCount} songs)")
-                      .setSingleChoiceItems(names, p.currentMediaItemIndex) { d, which ->
-                          p.seekTo(which, 0L); p.play(); d.dismiss()
-                      }
-                      .setNegativeButton("Close", null)
-                      .show()
+                  if (mode != 4) prevMode = mode
+                  mode = 4
+                  refresh()
+                  val idx = p.currentMediaItemIndex
+                  listView.post { listView.setSelection((idx - 2).coerceAtLeast(0)) }
               }
 
               private fun confirmDelete(s: Song) {
@@ -477,9 +473,11 @@ jobs:
 
               private fun songRow(s: Song) = Row(s.title, (if (s.artist.isNotBlank() && s.artist != "<unknown>") s.artist + " • " else "") + fmt(s.duration), 1, s.path)
 
+              private fun tabIdx() = when (mode) { 0 -> 0; 1 -> 1; 2, 3 -> 2; else -> -1 }
+
               private fun refresh() {
                   rows.clear()
-                  tabs.forEachIndexed { i, b -> b.alpha = if (i == minOf(mode, 2)) 1f else 0.45f; b.setTypeface(null, if (i == minOf(mode, 2)) Typeface.BOLD else Typeface.NORMAL) }
+                  tabs.forEachIndexed { i, b -> b.alpha = if (i == tabIdx()) 1f else 0.45f; b.setTypeface(null, if (i == tabIdx()) Typeface.BOLD else Typeface.NORMAL) }
                   when (mode) {
                       0 -> {
                           header.text = "All songs (${songs.size})"
@@ -506,6 +504,15 @@ jobs:
                           header.text = "Playlists"
                           rows.add(Row("＋  New playlist", "", 4, ""))
                           playlists.names().forEach { rows.add(Row("🎵  $it", "${playlists.get(it).count { p -> byPath.containsKey(p) }} songs", 2, it)) }
+                      }
+                      4 -> {
+                          val p = PlayerHolder.p
+                          header.text = "Play list (${p.mediaItemCount} songs)   (back = thirumba)"
+                          for (i in 0 until p.mediaItemCount) {
+                              val mi = p.getMediaItemAt(i)
+                              val sg = byPath[mi.mediaId]
+                              rows.add(if (sg != null) songRow(sg) else Row(mi.mediaMetadata.title?.toString() ?: "Song", "", 1, mi.mediaId))
+                          }
                       }
                       3 -> {
                           header.text = "Playlist: $curPlaylist"
@@ -536,6 +543,11 @@ jobs:
                       2 -> { curPlaylist = r.key; mode = 3; refresh() }
                       4 -> prompt("New playlist", "") { playlists.create(it); refresh() }
                       1 -> {
+                          if (mode == 4) {
+                              val i = rows.indexOfFirst { it === r }
+                              if (i >= 0) { PlayerHolder.p.seekTo(i, 0L); PlayerHolder.p.play() }
+                              return
+                          }
                           val q = rows.filter { it.type == 1 }.mapNotNull { byPath[it.key] }
                           play(q, q.indexOfFirst { it.path == r.key }.coerceAtLeast(0))
                       }
@@ -796,6 +808,7 @@ jobs:
               @Deprecated("Deprecated in Java")
               override fun onBackPressed() {
                   when {
+                      mode == 4 -> { mode = prevMode; refresh() }
                       mode == 3 -> { mode = 2; refresh() }
                       mode == 1 && curDir != root -> { curDir = curDir.substringBeforeLast('/'); if (!curDir.startsWith(root)) curDir = root; refresh() }
                       else -> super.onBackPressed()
