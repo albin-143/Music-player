@@ -1,0 +1,1101 @@
+name: Build ABH Music Player APK
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Project files create pannu
+        run: |
+          mkdir -p abh-build/app
+          cat > abh-build/app/build.gradle.kts <<'ABH_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          val vc = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
+
+          android {
+              namespace = "com.abh.music"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.abh.music"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = vc
+                  versionName = "1.$vc"
+              }
+              signingConfigs {
+                  create("abh") {
+                      storeFile = file("abh.jks")
+                      storePassword = "abhmusic123"
+                      keyAlias = "abh"
+                      keyPassword = "abhmusic123"
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig = signingConfigs.getByName("abh")
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.media3:media3-exoplayer:1.4.1")
+              implementation("androidx.media3:media3-session:1.4.1")
+          }
+          ABH_EOF
+          mkdir -p abh-build/app/src/main
+          cat > abh-build/app/src/main/AndroidManifest.xml <<'ABH_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:requestLegacyExternalStorage="true"
+                  android:allowBackup="true">
+                  <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".PlaybackService" android:exported="true"
+                      android:foregroundServiceType="mediaPlayback">
+                      <intent-filter>
+                          <action android:name="androidx.media3.session.MediaSessionService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          ABH_EOF
+          mkdir -p abh-build/app/src/main/java/com/abh/music
+          cat > abh-build/app/src/main/java/com/abh/music/MainActivity.kt <<'ABH_EOF'
+          package com.abh.music
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.RecoverableSecurityException
+          import android.content.ComponentName
+          import android.content.ContentValues
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.media.MediaPlayer
+          import android.media.RingtoneManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.MediaStore
+          import android.provider.Settings
+          import android.text.TextUtils
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.MediaMetadata
+          import androidx.media3.common.Player
+          import androidx.media3.session.MediaController
+          import androidx.media3.session.SessionToken
+          import java.io.File
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity() {
+
+              private val PRIMARY = 0xFF7C4DFF.toInt()
+              private val REQ_PERM = 1
+              private val REQ_DELETE = 2
+              private val REQ_DELETE_Q = 3
+
+              private var songs: List<Song> = emptyList()
+              private var byPath: Map<String, Song> = emptyMap()
+              private lateinit var playlists: Playlists
+
+              private var mode = 0 // 0 songs, 1 folders, 2 playlists, 3 playlist detail
+              private var root = "/storage"
+              private var curDir = "/storage"
+              private var curPlaylist = ""
+              private val rows = ArrayList<Row>()
+
+              private lateinit var adapter: ArrayAdapter<Row>
+              private lateinit var listView: ListView
+              private lateinit var header: TextView
+              private lateinit var nowText: TextView
+              private lateinit var timeText: TextView
+              private lateinit var seek: SeekBar
+              private lateinit var btnPlay: Button
+              private lateinit var btnShuffle: Button
+              private lateinit var btnRepeat: Button
+              private val tabs = ArrayList<Button>()
+
+              private val handler = Handler(Looper.getMainLooper())
+              private var tracking = false
+              private var pendingDelete: Song? = null
+              private var pendingRingtone: Uri? = null
+              private var controller: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
+              private var previewPlayer: MediaPlayer? = null
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+              private fun fmt(ms: Long): String { val s = ms / 1000; return "%d:%02d".format(s / 60, s % 60) }
+
+              private val playerListener = object : Player.Listener {
+                  override fun onIsPlayingChanged(isPlaying: Boolean) = updateNow()
+                  override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = updateNow()
+              }
+
+              private val ticker = object : Runnable {
+                  override fun run() {
+                      val p = PlayerHolder.p
+                      val d = p.duration
+                      if (d > 0) {
+                          seek.max = d.toInt()
+                          if (!tracking) seek.progress = p.currentPosition.toInt()
+                          timeText.text = "${fmt(p.currentPosition)} / ${fmt(d)}"
+                      }
+                      handler.postDelayed(this, 500)
+                  }
+              }
+
+              // ---------------------------------------------------------------- UI
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  PlayerHolder.init(this)
+                  playlists = Playlists(this)
+                  buildUi()
+                  PlayerHolder.p.addListener(playerListener)
+                  updateNow()
+                  handler.post(ticker)
+
+                  val perms = if (Build.VERSION.SDK_INT >= 33)
+                      arrayOf(Manifest.permission.READ_MEDIA_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
+                  else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+                  if (checkSelfPermission(perms[0]) == PackageManager.PERMISSION_GRANTED) start()
+                  else requestPermissions(perms, REQ_PERM)
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  val audioPerm = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO
+                  else Manifest.permission.READ_EXTERNAL_STORAGE
+                  if (checkSelfPermission(audioPerm) == PackageManager.PERMISSION_GRANTED) start()
+                  else toast("Storage permission venum")
+              }
+
+              private fun start() {
+                  loadSongs()
+                  refresh()
+                  try {
+                      val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
+                      controller = MediaController.Builder(this, token).buildAsync()
+                  } catch (_: Exception) {}
+              }
+
+              private fun buildUi() {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      fitsSystemWindows = true
+                      setBackgroundColor(Color.WHITE)
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "ABH Music Player"; textSize = 20f; typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(Color.WHITE); setBackgroundColor(PRIMARY)
+                      setPadding(dp(16), dp(14), dp(16), dp(14))
+                  })
+
+                  val tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  listOf("Songs", "Folders", "Playlists").forEachIndexed { i, name ->
+                      val b = Button(this, null, android.R.attr.borderlessButtonStyle).apply {
+                          text = name; isAllCaps = false
+                          setOnClickListener {
+                              mode = i
+                              if (i == 1) curDir = this@MainActivity.root
+                              refresh()
+                          }
+                      }
+                      tabs.add(b)
+                      tabRow.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  }
+                  root.addView(tabRow)
+
+                  header = TextView(this).apply {
+                      setPadding(dp(16), dp(4), dp(16), dp(4)); setTextColor(Color.DKGRAY)
+                      maxLines = 1; ellipsize = TextUtils.TruncateAt.START
+                  }
+                  root.addView(header)
+
+                  adapter = object : ArrayAdapter<Row>(this, android.R.layout.simple_list_item_2, android.R.id.text1, rows) {
+                      override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                          val v = super.getView(position, convertView, parent)
+                          val r = getItem(position)!!
+                          v.findViewById<TextView>(android.R.id.text1).text = r.title
+                          v.findViewById<TextView>(android.R.id.text2).text = r.sub
+                          return v
+                      }
+                  }
+                  listView = ListView(this).apply {
+                      adapter = this@MainActivity.adapter
+                      setOnItemClickListener { _, _, pos, _ -> onRowClick(rows[pos]) }
+                      setOnItemLongClickListener { _, _, pos, _ -> onRowLong(rows[pos]); true }
+                  }
+                  root.addView(listView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  val panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(0xFFF1EBFF.toInt())
+                      setPadding(dp(12), dp(8), dp(12), dp(4))
+                  }
+                  nowText = TextView(this).apply {
+                      textSize = 15f; typeface = Typeface.DEFAULT_BOLD; maxLines = 1
+                      ellipsize = TextUtils.TruncateAt.END
+                  }
+                  timeText = TextView(this).apply { textSize = 12f; gravity = Gravity.END }
+                  seek = SeekBar(this).apply {
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar?, progress: Int, fromUser: Boolean) {
+                              if (fromUser) PlayerHolder.p.seekTo(progress.toLong())
+                          }
+                          override fun onStartTrackingTouch(s: SeekBar?) { tracking = true }
+                          override fun onStopTrackingTouch(s: SeekBar?) { tracking = false }
+                      })
+                  }
+                  val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  fun cb(t: String, action: (Button) -> Unit): Button {
+                      val b = Button(this, null, android.R.attr.borderlessButtonStyle).apply {
+                          text = t; textSize = 18f; isAllCaps = false
+                          setOnClickListener { action(this) }
+                      }
+                      controls.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                      return b
+                  }
+                  btnShuffle = cb("🔀") {
+                      val p = PlayerHolder.p; p.shuffleModeEnabled = !p.shuffleModeEnabled; updateNow()
+                  }
+                  cb("⏮") { PlayerHolder.p.seekToPreviousMediaItem() }
+                  btnPlay = cb("▶") {
+                      val p = PlayerHolder.p
+                      if (p.isPlaying) p.pause() else { if (p.playbackState == Player.STATE_IDLE) p.prepare(); p.play() }
+                  }
+                  cb("⏭") { PlayerHolder.p.seekToNextMediaItem() }
+                  btnRepeat = cb("🔁") {
+                      val p = PlayerHolder.p
+                      p.repeatMode = when (p.repeatMode) {
+                          Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+                          Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+                          else -> Player.REPEAT_MODE_OFF
+                      }
+                      updateNow()
+                  }
+                  cb("EQ") { showEqualizer() }.textSize = 14f
+
+                  panel.addView(nowText); panel.addView(seek); panel.addView(timeText); panel.addView(controls)
+                  root.addView(panel)
+                  setContentView(root)
+              }
+
+              private fun updateNow() {
+                  val p = PlayerHolder.p
+                  nowText.text = p.mediaMetadata.title?.toString() ?: "Nothing playing"
+                  btnPlay.text = if (p.isPlaying) "⏸" else "▶"
+                  btnShuffle.alpha = if (p.shuffleModeEnabled) 1f else 0.35f
+                  btnRepeat.alpha = if (p.repeatMode == Player.REPEAT_MODE_OFF) 0.35f else 1f
+                  btnRepeat.text = if (p.repeatMode == Player.REPEAT_MODE_ONE) "🔂" else "🔁"
+              }
+
+              // ---------------------------------------------------------------- data
+
+              private fun loadSongs() {
+                  val list = ArrayList<Song>()
+                  val proj = arrayOf(
+                      MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.ARTIST,
+                      MediaStore.Audio.Media.DATA, MediaStore.Audio.Media.DURATION
+                  )
+                  contentResolver.query(
+                      MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, proj,
+                      "${MediaStore.Audio.Media.IS_MUSIC} != 0", null, "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE"
+                  )?.use { c ->
+                      while (c.moveToNext()) {
+                          val path = c.getString(3) ?: continue
+                          list.add(Song(c.getLong(0), c.getString(1) ?: File(path).nameWithoutExtension,
+                              c.getString(2) ?: "", path, c.getLong(4)))
+                      }
+                  }
+                  songs = list
+                  byPath = list.associateBy { it.path }
+                  root = commonRoot()
+                  if (!curDir.startsWith(root)) curDir = root
+              }
+
+              private fun commonRoot(): String {
+                  if (songs.isEmpty()) return "/storage"
+                  var p = songs[0].folder.split('/')
+                  for (s in songs) {
+                      val q = s.folder.split('/')
+                      var i = 0
+                      while (i < p.size && i < q.size && p[i] == q[i]) i++
+                      p = p.subList(0, i)
+                  }
+                  return p.joinToString("/").ifEmpty { "/" }
+              }
+
+              private fun songRow(s: Song) = Row(s.title, (if (s.artist.isNotBlank() && s.artist != "<unknown>") s.artist + " • " else "") + fmt(s.duration), 1, s.path)
+
+              private fun refresh() {
+                  rows.clear()
+                  tabs.forEachIndexed { i, b -> b.alpha = if (i == minOf(mode, 2)) 1f else 0.45f; b.setTypeface(null, if (i == minOf(mode, 2)) Typeface.BOLD else Typeface.NORMAL) }
+                  when (mode) {
+                      0 -> {
+                          header.text = "All songs (${songs.size})"
+                          songs.forEach { rows.add(songRow(it)) }
+                      }
+                      1 -> {
+                          header.text = curDir + "   (folder long-press = play all)"
+                          if (curDir != root) rows.add(Row("⬆  ..", "Back", 3, ""))
+                          val subs = LinkedHashMap<String, Int>()
+                          val here = ArrayList<Song>()
+                          for (s in songs) {
+                              if (s.folder == curDir) here.add(s)
+                              else if (s.folder.startsWith("$curDir/")) {
+                                  val child = curDir + "/" + s.folder.substring(curDir.length + 1).substringBefore('/')
+                                  subs[child] = (subs[child] ?: 0) + 1
+                              }
+                          }
+                          subs.keys.sortedBy { it.lowercase() }.forEach {
+                              rows.add(Row("📁  " + it.substringAfterLast('/'), "${subs[it]} songs", 0, it))
+                          }
+                          here.forEach { rows.add(songRow(it)) }
+                      }
+                      2 -> {
+                          header.text = "Playlists"
+                          rows.add(Row("＋  New playlist", "", 4, ""))
+                          playlists.names().forEach { rows.add(Row("🎵  $it", "${playlists.get(it).count { p -> byPath.containsKey(p) }} songs", 2, it)) }
+                      }
+                      3 -> {
+                          header.text = "Playlist: $curPlaylist"
+                          playlists.get(curPlaylist).mapNotNull { byPath[it] }.forEach { rows.add(songRow(it)) }
+                      }
+                  }
+                  adapter.notifyDataSetChanged()
+              }
+
+              // ---------------------------------------------------------------- list actions
+
+              private fun item(s: Song) = MediaItem.Builder()
+                  .setMediaId(s.path).setUri(s.uri)
+                  .setMediaMetadata(MediaMetadata.Builder().setTitle(s.title).setArtist(s.artist).build())
+                  .build()
+
+              private fun play(q: List<Song>, start: Int) {
+                  if (q.isEmpty()) { toast("Songs illa"); return }
+                  val p = PlayerHolder.p
+                  p.setMediaItems(q.map { item(it) }, start, 0L)
+                  p.prepare(); p.play()
+              }
+
+              private fun onRowClick(r: Row) {
+                  when (r.type) {
+                      0 -> { curDir = r.key; refresh() }
+                      3 -> { curDir = curDir.substringBeforeLast('/'); if (!curDir.startsWith(root)) curDir = root; refresh() }
+                      2 -> { curPlaylist = r.key; mode = 3; refresh() }
+                      4 -> prompt("New playlist", "") { playlists.create(it); refresh() }
+                      1 -> {
+                          val q = rows.filter { it.type == 1 }.mapNotNull { byPath[it.key] }
+                          play(q, q.indexOfFirst { it.path == r.key }.coerceAtLeast(0))
+                      }
+                  }
+              }
+
+              private fun onRowLong(r: Row) {
+                  when (r.type) {
+                      0 -> { // folder: play everything inside including all sub-folders
+                          val q = songs.filter { it.folder == r.key || it.folder.startsWith(r.key + "/") }.sortedBy { it.path.lowercase() }
+                          toast("${q.size} songs play aaguthu")
+                          play(q, 0)
+                      }
+                      1 -> byPath[r.key]?.let { songMenu(it) }
+                      2 -> AlertDialog.Builder(this).setTitle(r.key).setItems(arrayOf("Play", "Rename", "Delete playlist")) { _, w ->
+                          when (w) {
+                              0 -> play(playlists.get(r.key).mapNotNull { byPath[it] }, 0)
+                              1 -> prompt("Rename playlist", r.key) { playlists.rename(r.key, it); refresh() }
+                              2 -> { playlists.delete(r.key); refresh() }
+                          }
+                      }.show()
+                  }
+              }
+
+              private fun songMenu(s: Song) {
+                  val inPl = mode == 3
+                  val items = arrayListOf("Play", "Add to playlist", "Edit / Set ringtone", "Delete")
+                  if (inPl) items.add("Remove from playlist")
+                  AlertDialog.Builder(this).setTitle(s.title).setItems(items.toTypedArray()) { _, w ->
+                      when (w) {
+                          0 -> play(listOf(s), 0)
+                          1 -> addToPlaylist(s)
+                          2 -> ringtoneEditor(s)
+                          3 -> AlertDialog.Builder(this)
+                              .setTitle("Delete?")
+                              .setMessage("'${s.title}' phone la irundhu permanent ah delete aagum.")
+                              .setPositiveButton("Delete") { _, _ -> doDelete(s) }
+                              .setNegativeButton("Cancel", null).show()
+                          4 -> { playlists.remove(curPlaylist, s.path); refresh() }
+                      }
+                  }.show()
+              }
+
+              private fun addToPlaylist(s: Song) {
+                  val names = playlists.names()
+                  val arr = (names + "＋ New playlist").toTypedArray()
+                  AlertDialog.Builder(this).setTitle("Add to playlist").setItems(arr) { _, w ->
+                      if (w < names.size) { playlists.add(names[w], s.path); toast("Added to ${names[w]}") }
+                      else prompt("New playlist", "") { playlists.create(it); playlists.add(it, s.path); toast("Added to $it") }
+                  }.show()
+              }
+
+              private fun prompt(title: String, initial: String, ok: (String) -> Unit) {
+                  val et = EditText(this).apply { setText(initial); setSingleLine() }
+                  AlertDialog.Builder(this).setTitle(title).setView(et)
+                      .setPositiveButton("OK") { _, _ -> val t = et.text.toString().trim(); if (t.isNotEmpty()) ok(t) }
+                      .setNegativeButton("Cancel", null).show()
+              }
+
+              // ---------------------------------------------------------------- delete (also removes the real file)
+
+              private fun doDelete(s: Song) {
+                  pendingDelete = s
+                  try {
+                      if (Build.VERSION.SDK_INT >= 30) {
+                          val pi = MediaStore.createDeleteRequest(contentResolver, listOf(s.uri))
+                          startIntentSenderForResult(pi.intentSender, REQ_DELETE, null, 0, 0, 0)
+                      } else {
+                          val n = contentResolver.delete(s.uri, null, null)
+                          if (n > 0) afterDelete(s) else toast("Delete aagala")
+                      }
+                  } catch (e: SecurityException) {
+                      if (Build.VERSION.SDK_INT >= 29 && e is RecoverableSecurityException) {
+                          startIntentSenderForResult(e.userAction.actionIntent.intentSender, REQ_DELETE_Q, null, 0, 0, 0)
+                      } else toast("Delete permission illa")
+                  } catch (e: Exception) { toast("Delete aagala: ${e.message}") }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  val s = pendingDelete ?: return
+                  if (requestCode == REQ_DELETE && resultCode == RESULT_OK) afterDelete(s)
+                  if (requestCode == REQ_DELETE_Q && resultCode == RESULT_OK) {
+                      try { contentResolver.delete(s.uri, null, null); afterDelete(s) } catch (_: Exception) { toast("Delete aagala") }
+                  }
+              }
+
+              private fun afterDelete(s: Song) {
+                  val p = PlayerHolder.p
+                  for (i in p.mediaItemCount - 1 downTo 0) if (p.getMediaItemAt(i).mediaId == s.path) p.removeMediaItem(i)
+                  playlists.removeEverywhere(s.path)
+                  pendingDelete = null
+                  loadSongs(); refresh()
+                  toast("Deleted ✔")
+              }
+
+              // ---------------------------------------------------------------- edit (trim) + ringtone
+
+              private fun ringtoneEditor(s: Song) {
+                  PlayerHolder.p.pause()
+                  val durSec = (s.duration / 1000).toInt().coerceAtLeast(2)
+                  val ll = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(12), dp(20), dp(8)) }
+                  val tvStart = TextView(this)
+                  val tvEnd = TextView(this)
+                  val sbStart = SeekBar(this).apply { max = durSec }
+                  val sbEnd = SeekBar(this).apply { max = durSec }
+                  sbStart.progress = 0
+                  sbEnd.progress = minOf(30, durSec)
+                  fun labels() {
+                      tvStart.text = "Start: ${fmt(sbStart.progress * 1000L)}"
+                      tvEnd.text = "End: ${fmt(sbEnd.progress * 1000L)}   (length ${sbEnd.progress - sbStart.progress}s)"
+                  }
+                  labels()
+                  sbStart.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(sb: SeekBar?, v: Int, u: Boolean) {
+                          if (sbEnd.progress < v + 1) sbEnd.progress = minOf(durSec, v + 1)
+                          labels()
+                      }
+                      override fun onStartTrackingTouch(sb: SeekBar?) {}
+                      override fun onStopTrackingTouch(sb: SeekBar?) {}
+                  })
+                  sbEnd.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(sb: SeekBar?, v: Int, u: Boolean) {
+                          if (v < sbStart.progress + 1) sbEnd.progress = minOf(durSec, sbStart.progress + 1)
+                          labels()
+                      }
+                      override fun onStartTrackingTouch(sb: SeekBar?) {}
+                      override fun onStopTrackingTouch(sb: SeekBar?) {}
+                  })
+                  val btnPrev = Button(this).apply { text = "▶ Preview"; isAllCaps = false }
+                  val btnSet = Button(this).apply { text = "Set as ringtone"; isAllCaps = false }
+                  val btnSave = Button(this).apply { text = "Save cut only (Ringtones folder)"; isAllCaps = false }
+                  ll.addView(tvStart); ll.addView(sbStart); ll.addView(tvEnd); ll.addView(sbEnd)
+                  ll.addView(btnPrev); ll.addView(btnSet); ll.addView(btnSave)
+
+                  fun stopPreview() { try { previewPlayer?.release() } catch (_: Exception) {}; previewPlayer = null }
+                  btnPrev.setOnClickListener {
+                      stopPreview()
+                      try {
+                          val mp = MediaPlayer()
+                          mp.setDataSource(this, s.uri); mp.prepare()
+                          mp.seekTo(sbStart.progress * 1000); mp.start()
+                          previewPlayer = mp
+                          handler.postDelayed({ if (previewPlayer === mp) stopPreview() }, (sbEnd.progress - sbStart.progress) * 1000L)
+                      } catch (_: Exception) { toast("Preview aagala") }
+                  }
+                  fun export(setRingtone: Boolean) {
+                      stopPreview()
+                      val a = sbStart.progress * 1000L
+                      val b = sbEnd.progress * 1000L
+                      toast("Cutting...")
+                      thread {
+                          try {
+                              val tmp = File(cacheDir, "cut.m4a")
+                              if (tmp.exists()) tmp.delete()
+                              Trimmer.trim(this, s.uri, a, b, tmp)
+                              val uri = saveToRingtones(tmp, s.title)
+                              tmp.delete()
+                              runOnUiThread { if (setRingtone) applyRingtone(uri) else toast("Saved in Ringtones folder ✔") }
+                          } catch (e: Exception) {
+                              runOnUiThread { toast("Failed: ${e.message}") }
+                          }
+                      }
+                  }
+                  btnSet.setOnClickListener { export(true) }
+                  btnSave.setOnClickListener { export(false) }
+
+                  AlertDialog.Builder(this).setTitle("Edit: ${s.title}").setView(ScrollView(this).apply { addView(ll) })
+                      .setNegativeButton("Close", null)
+                      .setOnDismissListener { stopPreview() }
+                      .show()
+              }
+
+              private fun saveToRingtones(file: File, title: String): Uri {
+                  val clean = title.replace(Regex("[^A-Za-z0-9 _-]"), "").trim().ifEmpty { "song" }
+                  val v = ContentValues().apply {
+                      put(MediaStore.Audio.Media.DISPLAY_NAME, "${clean}_ringtone.m4a")
+                      put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4")
+                      put(MediaStore.Audio.Media.TITLE, "$clean (ABH)")
+                      put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_RINGTONES)
+                      put(MediaStore.Audio.Media.IS_RINGTONE, true)
+                      put(MediaStore.Audio.Media.IS_MUSIC, false)
+                      put(MediaStore.Audio.Media.IS_PENDING, 1)
+                  }
+                  val uri = contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, v)
+                      ?: throw IllegalStateException("Cannot create file")
+                  contentResolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
+                  v.clear(); v.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                  contentResolver.update(uri, v, null, null)
+                  return uri
+              }
+
+              private fun applyRingtone(uri: Uri) {
+                  if (Settings.System.canWrite(this)) {
+                      RingtoneManager.setActualDefaultRingtoneUri(this, RingtoneManager.TYPE_RINGTONE, uri)
+                      toast("Ringtone set ✔")
+                  } else {
+                      pendingRingtone = uri
+                      toast("'Modify system settings' allow pannunga, apram back varunga")
+                      startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")))
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val u = pendingRingtone
+                  if (u != null && Settings.System.canWrite(this)) {
+                      pendingRingtone = null
+                      RingtoneManager.setActualDefaultRingtoneUri(this, RingtoneManager.TYPE_RINGTONE, u)
+                      toast("Ringtone set ✔")
+                  }
+              }
+
+              // ---------------------------------------------------------------- equalizer
+
+              private fun showEqualizer() {
+                  if (PlayerHolder.eq == null) PlayerHolder.attachEq()
+                  val eq = PlayerHolder.eq
+                  if (eq == null) { toast("Equalizer indha phone la support illa"); return }
+                  val range = eq.bandLevelRange
+                  val min = range[0].toInt()
+                  val max = range[1].toInt()
+                  val ll = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(12), dp(20), dp(8)) }
+                  val sw = Switch(this).apply { text = "Equalizer ON"; isChecked = eq.enabled }
+                  sw.setOnCheckedChangeListener { _, c -> eq.enabled = c; PlayerHolder.saveEq() }
+                  ll.addView(sw)
+                  val bars = ArrayList<SeekBar>()
+                  for (b in 0 until eq.numberOfBands) {
+                      val band = b.toShort()
+                      ll.addView(TextView(this).apply { text = "${eq.getCenterFreq(band) / 1000} Hz"; setPadding(0, dp(10), 0, 0) })
+                      val sb = SeekBar(this).apply {
+                          this.max = max - min
+                          progress = eq.getBandLevel(band) - min
+                          setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                              override fun onProgressChanged(s: SeekBar?, v: Int, fromUser: Boolean) {
+                                  if (fromUser) eq.setBandLevel(band, (v + min).toShort())
+                              }
+                              override fun onStartTrackingTouch(s: SeekBar?) {}
+                              override fun onStopTrackingTouch(s: SeekBar?) { PlayerHolder.saveEq() }
+                          })
+                      }
+                      bars.add(sb); ll.addView(sb)
+                  }
+                  val presets = Button(this).apply { text = "Presets"; isAllCaps = false }
+                  presets.setOnClickListener {
+                      val names = Array(eq.numberOfPresets.toInt()) { eq.getPresetName(it.toShort()) }
+                      AlertDialog.Builder(this).setTitle("Preset").setItems(names) { _, w ->
+                          eq.usePreset(w.toShort())
+                          for (i in bars.indices) bars[i].progress = eq.getBandLevel(i.toShort()) - min
+                          PlayerHolder.saveEq()
+                      }.show()
+                  }
+                  ll.addView(presets)
+                  AlertDialog.Builder(this).setTitle("Equalizer").setView(ScrollView(this).apply { addView(ll) })
+                      .setPositiveButton("Done", null).show()
+              }
+
+              // ---------------------------------------------------------------- lifecycle
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  when {
+                      mode == 3 -> { mode = 2; refresh() }
+                      mode == 1 && curDir != root -> { curDir = curDir.substringBeforeLast('/'); if (!curDir.startsWith(root)) curDir = root; refresh() }
+                      else -> super.onBackPressed()
+                  }
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacksAndMessages(null)
+                  PlayerHolder.p.removeListener(playerListener)
+                  try { previewPlayer?.release() } catch (_: Exception) {}
+                  try { controller?.let { MediaController.releaseFuture(it) } } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+          }
+          ABH_EOF
+          mkdir -p abh-build/app/src/main/java/com/abh/music
+          cat > abh-build/app/src/main/java/com/abh/music/Models.kt <<'ABH_EOF'
+          package com.abh.music
+
+          import android.content.ContentUris
+          import android.net.Uri
+          import android.provider.MediaStore
+
+          data class Song(val id: Long, val title: String, val artist: String, val path: String, val duration: Long) {
+              val uri: Uri get() = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+              val folder: String get() = path.substringBeforeLast('/')
+          }
+
+          data class Row(val title: String, val sub: String, val type: Int, val key: String)
+          // Row.type: 0 = folder, 1 = song, 2 = playlist, 3 = up, 4 = new playlist
+          ABH_EOF
+          mkdir -p abh-build/app/src/main/java/com/abh/music
+          cat > abh-build/app/src/main/java/com/abh/music/PlaybackService.kt <<'ABH_EOF'
+          package com.abh.music
+
+          import androidx.media3.session.MediaSession
+          import androidx.media3.session.MediaSessionService
+
+          class PlaybackService : MediaSessionService() {
+              private var session: MediaSession? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  PlayerHolder.init(this)
+                  session = MediaSession.Builder(this, PlayerHolder.p).build()
+              }
+
+              override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
+
+              override fun onDestroy() {
+                  session?.release()
+                  session = null
+                  super.onDestroy()
+              }
+          }
+          ABH_EOF
+          mkdir -p abh-build/app/src/main/java/com/abh/music
+          cat > abh-build/app/src/main/java/com/abh/music/PlayerHolder.kt <<'ABH_EOF'
+          package com.abh.music
+
+          import android.content.Context
+          import android.content.SharedPreferences
+          import android.media.audiofx.Equalizer
+          import androidx.media3.common.AudioAttributes
+          import androidx.media3.common.C
+          import androidx.media3.common.Player
+          import androidx.media3.exoplayer.ExoPlayer
+
+          object PlayerHolder {
+              lateinit var p: ExoPlayer
+              var eq: Equalizer? = null
+              private lateinit var prefs: SharedPreferences
+
+              fun init(ctx: Context) {
+                  if (::p.isInitialized) return
+                  val app = ctx.applicationContext
+                  prefs = app.getSharedPreferences("eq", Context.MODE_PRIVATE)
+                  p = ExoPlayer.Builder(app)
+                      .setAudioAttributes(
+                          AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true
+                      )
+                      .setHandleAudioBecomingNoisy(true)
+                      .setWakeMode(C.WAKE_MODE_LOCAL)
+                      .build()
+                  p.addListener(object : Player.Listener {
+                      override fun onAudioSessionIdChanged(audioSessionId: Int) { attachEq() }
+                  })
+                  attachEq()
+              }
+
+              fun attachEq() {
+                  try {
+                      eq?.release()
+                      val e = Equalizer(0, p.audioSessionId)
+                      for (i in 0 until e.numberOfBands) {
+                          if (prefs.contains("band$i")) e.setBandLevel(i.toShort(), prefs.getInt("band$i", 0).toShort())
+                      }
+                      e.enabled = prefs.getBoolean("on", true)
+                      eq = e
+                  } catch (_: Exception) { eq = null }
+              }
+
+              fun saveEq() {
+                  val e = eq ?: return
+                  val ed = prefs.edit()
+                  for (i in 0 until e.numberOfBands) ed.putInt("band$i", e.getBandLevel(i.toShort()).toInt())
+                  ed.putBoolean("on", e.enabled).apply()
+              }
+          }
+          ABH_EOF
+          mkdir -p abh-build/app/src/main/java/com/abh/music
+          cat > abh-build/app/src/main/java/com/abh/music/Playlists.kt <<'ABH_EOF'
+          package com.abh.music
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          class Playlists(ctx: Context) {
+              private val sp = ctx.getSharedPreferences("playlists", Context.MODE_PRIVATE)
+
+              private fun load(): LinkedHashMap<String, MutableList<String>> {
+                  val m = LinkedHashMap<String, MutableList<String>>()
+                  try {
+                      val o = JSONObject(sp.getString("data", "{}") ?: "{}")
+                      for (k in o.keys()) {
+                          val a = o.getJSONArray(k)
+                          m[k] = MutableList(a.length()) { a.getString(it) }
+                      }
+                  } catch (_: Exception) {}
+                  return m
+              }
+
+              private fun save(m: Map<String, List<String>>) {
+                  val o = JSONObject()
+                  for ((k, v) in m) o.put(k, JSONArray(v))
+                  sp.edit().putString("data", o.toString()).apply()
+              }
+
+              fun names(): List<String> = load().keys.toList()
+              fun get(name: String): List<String> = load()[name] ?: emptyList()
+
+              fun create(name: String) { val m = load(); if (!m.containsKey(name)) { m[name] = mutableListOf(); save(m) } }
+              fun delete(name: String) { val m = load(); m.remove(name); save(m) }
+              fun rename(old: String, new: String) {
+                  val m = load(); val l = m.remove(old) ?: return
+                  val n = LinkedHashMap<String, MutableList<String>>()
+                  for ((k, v) in m) n[k] = v
+                  n[new] = l; save(n)
+              }
+              fun add(name: String, path: String) {
+                  val m = load(); val l = m.getOrPut(name) { mutableListOf() }
+                  if (!l.contains(path)) l.add(path); save(m)
+              }
+              fun remove(name: String, path: String) { val m = load(); m[name]?.remove(path); save(m) }
+              fun removeEverywhere(path: String) { val m = load(); m.values.forEach { it.remove(path) }; save(m) }
+          }
+          ABH_EOF
+          mkdir -p abh-build/app/src/main/java/com/abh/music
+          cat > abh-build/app/src/main/java/com/abh/music/Trimmer.kt <<'ABH_EOF'
+          package com.abh.music
+
+          import android.content.Context
+          import android.media.MediaCodec
+          import android.media.MediaCodecInfo
+          import android.media.MediaExtractor
+          import android.media.MediaFormat
+          import android.media.MediaMuxer
+          import android.net.Uri
+          import java.io.File
+          import java.nio.ByteBuffer
+
+          /** Cuts [startMs, endMs] of any audio file and saves it as AAC (.m4a). */
+          object Trimmer {
+              fun trim(ctx: Context, uri: Uri, startMs: Long, endMs: Long, out: File) {
+                  val startUs = startMs * 1000
+                  val endUs = endMs * 1000
+                  val ex = MediaExtractor()
+                  ex.setDataSource(ctx, uri, null)
+                  var track = -1
+                  var inFmt: MediaFormat? = null
+                  for (i in 0 until ex.trackCount) {
+                      val f = ex.getTrackFormat(i)
+                      if ((f.getString(MediaFormat.KEY_MIME) ?: "").startsWith("audio/")) { track = i; inFmt = f; break }
+                  }
+                  if (track < 0 || inFmt == null) throw IllegalStateException("No audio track")
+                  ex.selectTrack(track)
+                  ex.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+
+                  val dec = MediaCodec.createDecoderByType(inFmt.getString(MediaFormat.KEY_MIME)!!)
+                  dec.configure(inFmt, null, null, 0)
+                  dec.start()
+
+                  var enc: MediaCodec? = null
+                  var muxer: MediaMuxer? = null
+                  var muxTrack = -1
+                  var muxStarted = false
+                  var sampleRate = 44100
+                  var channels = 2
+                  val dInfo = MediaCodec.BufferInfo()
+                  val eInfo = MediaCodec.BufferInfo()
+                  var inputDone = false
+                  var decDone = false
+                  var encDone = false
+                  var lastPts = 0L
+
+                  fun ensureEnc(fmt: MediaFormat) {
+                      if (enc != null) return
+                      sampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                      channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                      val ef = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels)
+                      ef.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                      ef.setInteger(MediaFormat.KEY_BIT_RATE, 128000)
+                      val e = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                      e.configure(ef, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                      e.start()
+                      enc = e
+                      muxer = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                  }
+
+                  fun drainEnc(timeoutUs: Long) {
+                      val e = enc ?: return
+                      while (true) {
+                          val i = e.dequeueOutputBuffer(eInfo, timeoutUs)
+                          if (i == MediaCodec.INFO_TRY_AGAIN_LATER) return
+                          if (i == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                              muxTrack = muxer!!.addTrack(e.outputFormat)
+                              muxer!!.start(); muxStarted = true
+                              continue
+                          }
+                          if (i >= 0) {
+                              val b = e.getOutputBuffer(i)!!
+                              if ((eInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) eInfo.size = 0
+                              if (eInfo.size > 0 && muxStarted) {
+                                  b.position(eInfo.offset)
+                                  b.limit(eInfo.offset + eInfo.size)
+                                  muxer!!.writeSampleData(muxTrack, b, eInfo)
+                              }
+                              e.releaseOutputBuffer(i, false)
+                              if ((eInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) { encDone = true; return }
+                          }
+                      }
+                  }
+
+                  fun feedEnc(data: ByteBuffer, size: Int, ptsUs: Long) {
+                      val e = enc!!
+                      val src = ByteArray(size)
+                      data.get(src)
+                      val bytesPerSec = sampleRate.toLong() * channels * 2
+                      var off = 0
+                      while (off < size) {
+                          val idx = e.dequeueInputBuffer(10000)
+                          if (idx < 0) { drainEnc(0); continue }
+                          val ib = e.getInputBuffer(idx)!!
+                          ib.clear()
+                          val n = minOf(ib.remaining(), size - off)
+                          ib.put(src, off, n)
+                          e.queueInputBuffer(idx, 0, n, ptsUs + off * 1_000_000L / bytesPerSec, 0)
+                          off += n
+                      }
+                  }
+
+                  try {
+                      while (!decDone) {
+                          if (!inputDone) {
+                              val i = dec.dequeueInputBuffer(10000)
+                              if (i >= 0) {
+                                  val buf = dec.getInputBuffer(i)!!
+                                  val n = ex.readSampleData(buf, 0)
+                                  if (n < 0 || ex.sampleTime > endUs) {
+                                      dec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                      inputDone = true
+                                  } else {
+                                      dec.queueInputBuffer(i, 0, n, ex.sampleTime, 0)
+                                      ex.advance()
+                                  }
+                              }
+                          }
+                          val o = dec.dequeueOutputBuffer(dInfo, 10000)
+                          if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                              ensureEnc(dec.outputFormat)
+                          } else if (o >= 0) {
+                              if (enc == null) ensureEnc(dec.outputFormat)
+                              val ob = dec.getOutputBuffer(o)!!
+                              val pts = dInfo.presentationTimeUs
+                              if (dInfo.size > 0 && pts >= startUs && pts < endUs) {
+                                  ob.position(dInfo.offset)
+                                  ob.limit(dInfo.offset + dInfo.size)
+                                  feedEnc(ob, dInfo.size, pts - startUs)
+                                  lastPts = pts - startUs
+                              }
+                              val eos = (dInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 || pts >= endUs
+                              dec.releaseOutputBuffer(o, false)
+                              if (eos) decDone = true
+                          }
+                          drainEnc(0)
+                      }
+                      val e = enc ?: throw IllegalStateException("Decode failed")
+                      var idx = e.dequeueInputBuffer(10000)
+                      while (idx < 0) { drainEnc(0); idx = e.dequeueInputBuffer(10000) }
+                      e.queueInputBuffer(idx, 0, 0, lastPts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                      while (!encDone) drainEnc(10000)
+                      if (!muxStarted) throw IllegalStateException("No audio written")
+                  } finally {
+                      try { dec.stop() } catch (_: Exception) {}
+                      try { dec.release() } catch (_: Exception) {}
+                      try { enc?.stop() } catch (_: Exception) {}
+                      try { enc?.release() } catch (_: Exception) {}
+                      try { if (muxStarted) muxer?.stop() } catch (_: Exception) {}
+                      try { muxer?.release() } catch (_: Exception) {}
+                      ex.release()
+                  }
+              }
+          }
+          ABH_EOF
+          mkdir -p abh-build/app/src/main/res/drawable
+          cat > abh-build/app/src/main/res/drawable/ic_note.xml <<'ABH_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <group android:scaleX="2.5" android:scaleY="2.5" android:translateX="24" android:translateY="24">
+                  <path android:fillColor="#FFFFFF"
+                      android:pathData="M12,3v10.55c-0.59,-0.34 -1.27,-0.55 -2,-0.55 -2.21,0 -4,1.79 -4,4s1.79,4 4,4 4,-1.79 4,-4V7h4V3h-6z" />
+              </group>
+          </vector>
+          ABH_EOF
+          mkdir -p abh-build/app/src/main/res/mipmap-anydpi-v26
+          cat > abh-build/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'ABH_EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/icon_bg" />
+              <foreground android:drawable="@drawable/ic_note" />
+          </adaptive-icon>
+          ABH_EOF
+          mkdir -p abh-build/app/src/main/res/mipmap-anydpi-v26
+          cat > abh-build/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml <<'ABH_EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/icon_bg" />
+              <foreground android:drawable="@drawable/ic_note" />
+          </adaptive-icon>
+          ABH_EOF
+          mkdir -p abh-build/app/src/main/res/values
+          cat > abh-build/app/src/main/res/values/colors.xml <<'ABH_EOF'
+          <resources><color name="icon_bg">#7C4DFF</color></resources>
+          ABH_EOF
+          mkdir -p abh-build/app/src/main/res/values
+          cat > abh-build/app/src/main/res/values/strings.xml <<'ABH_EOF'
+          <resources><string name="app_name">ABH Music Player</string></resources>
+          ABH_EOF
+          cat > abh-build/build.gradle.kts <<'ABH_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          ABH_EOF
+          cat > abh-build/gradle.properties <<'ABH_EOF'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          ABH_EOF
+          cat > abh-build/settings.gradle.kts <<'ABH_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "ABHMusic"
+          include(":app")
+          ABH_EOF
+      - name: Signing key (first time mattum create aagum, repo la save aagum)
+        run: |
+          if [ ! -f .abh/abh.jks ]; then
+            mkdir -p .abh
+            keytool -genkeypair -keystore .abh/abh.jks -storepass abhmusic123 -keypass abhmusic123 -alias abh -keyalg RSA -keysize 2048 -validity 36500 -dname "CN=ABH Music Player, O=ABH, C=IN"
+            git config user.name "github-actions"
+            git config user.email "actions@github.com"
+            git add .abh/abh.jks
+            git commit -m "Add signing key"
+            git push
+          fi
+          cp .abh/abh.jks abh-build/app/abh.jks
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Build release APK
+        working-directory: abh-build
+        run: gradle assembleRelease -PversionCode=${{ github.run_number }}
+      - name: Rename APK
+        run: cp abh-build/app/build/outputs/apk/release/app-release.apk ABH-Music-Player.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ABH-Music-Player
+          path: ABH-Music-Player.apk
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: ABH Music Player build ${{ github.run_number }}
+          files: ABH-Music-Player.apk
