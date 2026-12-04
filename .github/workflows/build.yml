@@ -1064,8 +1064,8 @@ jobs:
           kotlin.code.style=official
           ABH_EOF
           cat > abh-build/settings.gradle.kts <<'ABH_EOF'
-          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
-          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          pluginManagement { repositories { google(); maven("https://maven-central.storage-download.googleapis.com/maven2/"); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); maven("https://maven-central.storage-download.googleapis.com/maven2/"); mavenCentral() } }
           rootProject.name = "ABHMusic"
           include(":app")
           ABH_EOF
@@ -1086,7 +1086,13 @@ jobs:
           gradle-version: 8.7
       - name: Build release APK
         working-directory: abh-build
-        run: gradle assembleRelease -PversionCode=${{ github.run_number }}
+        run: |
+          for i in 1 2 3 4; do
+            gradle assembleRelease -PversionCode=${{ github.run_number }} && break
+            echo "Build failed (attempt $i), 60s la retry..."
+            sleep 60
+          done
+          test -f app/build/outputs/apk/release/app-release.apk
       - name: Rename APK
         run: cp abh-build/app/build/outputs/apk/release/app-release.apk ABH-Music-Player.apk
       - uses: actions/upload-artifact@v4
