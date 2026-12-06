@@ -588,7 +588,7 @@ jobs:
               private fun play(q: List<Song>, start: Int, pos: Long = 0L, folder: String = "") {
                   if (q.isEmpty()) { toast("Songs illa"); return }
                   val p = PlayerHolder.p
-                  PlayerHolder.setActiveFolder(folder)
+                  PlayerHolder.rememberFolder(folder)
                   p.setMediaItems(q.map { item(it) }, start, pos)
                   p.prepare(); p.play()
               }
@@ -1017,7 +1017,7 @@ jobs:
                   }
               }
 
-              fun setActiveFolder(f: String) {
+              fun rememberFolder(f: String) {
                   activeFolder = f
                   if (::state.isInitialized) state.edit().putString("active", f).apply()
               }
