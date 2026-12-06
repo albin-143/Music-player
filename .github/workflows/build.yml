@@ -110,7 +110,9 @@ jobs:
           import android.content.pm.PackageManager
           import android.graphics.Color
           import android.graphics.Typeface
+          import android.database.ContentObserver
           import android.media.MediaPlayer
+          import android.media.MediaScannerConnection
           import android.media.RingtoneManager
           import android.net.Uri
           import android.os.Build
@@ -159,6 +161,7 @@ jobs:
               private var prevMode = 0
               private var tickCount = 0
               private var anim = 0
+              private var started = false
               private var root = "/storage"
               private var curDir = "/storage"
               private var curPlaylist = ""
@@ -206,6 +209,27 @@ jobs:
                   }
               }
 
+              private val reloadRunnable = Runnable { reloadLibrary() }
+              private val mediaObserver = object : ContentObserver(handler) {
+                  override fun onChange(selfChange: Boolean) {
+                      handler.removeCallbacks(reloadRunnable)
+                      handler.postDelayed(reloadRunnable, 800)
+                  }
+              }
+
+              // new / deleted songs (file manager, downloads...) -> list refresh
+              private fun reloadLibrary() {
+                  if (!started) return
+                  loadSongs()
+                  if (songs.isNotEmpty()) {
+                      val p = PlayerHolder.p
+                      for (i in p.mediaItemCount - 1 downTo 0) {
+                          if (!byPath.containsKey(p.getMediaItemAt(i).mediaId)) p.removeMediaItem(i)
+                      }
+                  }
+                  refresh()
+              }
+
               // ---------------------------------------------------------------- UI
 
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -239,6 +263,8 @@ jobs:
                   loadSongs()
                   restoreLast()
                   refresh()
+                  started = true
+                  try { contentResolver.registerContentObserver(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, true, mediaObserver) } catch (_: Exception) {}
                   try {
                       val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
                       controller = MediaController.Builder(this, token).buildAsync()
@@ -453,6 +479,7 @@ jobs:
 
               private fun loadSongs() {
                   val list = ArrayList<Song>()
+                  val stale = ArrayList<String>()
                   val proj = arrayOf(
                       MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.ARTIST,
                       MediaStore.Audio.Media.DATA, MediaStore.Audio.Media.DURATION
@@ -463,9 +490,13 @@ jobs:
                   )?.use { c ->
                       while (c.moveToNext()) {
                           val path = c.getString(3) ?: continue
+                          if (!File(path).exists()) { stale.add(path); continue }
                           list.add(Song(c.getLong(0), c.getString(1) ?: File(path).nameWithoutExtension,
                               c.getString(2) ?: "", path, c.getLong(4)))
                       }
+                  }
+                  if (stale.isNotEmpty()) {
+                      try { MediaScannerConnection.scanFile(applicationContext, stale.toTypedArray(), null, null) } catch (_: Exception) {}
                   }
                   songs = list
                   byPath = list.associateBy { it.path }
@@ -806,6 +837,7 @@ jobs:
 
               override fun onResume() {
                   super.onResume()
+                  if (started) reloadLibrary()
                   val u = pendingRingtone
                   if (u != null && Settings.System.canWrite(this)) {
                       pendingRingtone = null
@@ -872,6 +904,7 @@ jobs:
 
               override fun onDestroy() {
                   handler.removeCallbacksAndMessages(null)
+                  try { contentResolver.unregisterContentObserver(mediaObserver) } catch (_: Exception) {}
                   PlayerHolder.p.removeListener(playerListener)
                   try { previewPlayer?.release() } catch (_: Exception) {}
                   try { controller?.let { MediaController.releaseFuture(it) } } catch (_: Exception) {}
