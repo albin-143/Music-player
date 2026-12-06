@@ -157,6 +157,7 @@ jobs:
 
               private var mode = 0 // 0 songs, 1 folders, 2 playlists, 3 playlist detail, 4 now-playing queue
               private var prevMode = 0
+              private var tickCount = 0
               private var root = "/storage"
               private var curDir = "/storage"
               private var curPlaylist = ""
@@ -198,6 +199,7 @@ jobs:
                           if (!tracking) seek.progress = p.currentPosition.toInt()
                           timeText.text = "${fmt(p.currentPosition)} / ${fmt(d)}"
                       }
+                      if (p.isPlaying && ++tickCount % 10 == 0) PlayerHolder.saveIndex()
                       handler.postDelayed(this, 500)
                   }
               }
@@ -208,6 +210,9 @@ jobs:
                   super.onCreate(savedInstanceState)
                   PlayerHolder.init(this)
                   playlists = Playlists(this)
+                  val ui = getSharedPreferences("ui", MODE_PRIVATE)
+                  mode = ui.getInt("mode", 0).coerceIn(0, 2)
+                  curDir = ui.getString("dir", "/storage") ?: "/storage"
                   buildUi()
                   PlayerHolder.p.addListener(playerListener)
                   updateNow()
@@ -230,6 +235,7 @@ jobs:
 
               private fun start() {
                   loadSongs()
+                  restoreLast()
                   refresh()
                   try {
                       val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
@@ -457,6 +463,22 @@ jobs:
                   byPath = list.associateBy { it.path }
                   root = commonRoot()
                   if (!curDir.startsWith(root)) curDir = root
+                  if (songs.none { it.folder == curDir || it.folder.startsWith("$curDir/") }) curDir = root
+              }
+
+              private fun restoreLast() {
+                  val p = PlayerHolder.p
+                  if (p.mediaItemCount > 0) return
+                  val list = PlayerHolder.savedQueue().mapNotNull { byPath[it] }
+                  if (list.isEmpty()) return
+                  var idx = list.indexOfFirst { it.path == PlayerHolder.savedCur() }
+                  var pos = PlayerHolder.savedPos()
+                  if (idx < 0) { idx = 0; pos = 0L }
+                  p.shuffleModeEnabled = PlayerHolder.savedShuffle()
+                  p.repeatMode = PlayerHolder.savedRepeat()
+                  p.setMediaItems(list.map { item(it) }, idx, pos)
+                  p.prepare()
+                  updateNow()
               }
 
               private fun commonRoot(): String {
@@ -476,6 +498,7 @@ jobs:
               private fun tabIdx() = when (mode) { 0 -> 0; 1 -> 1; 2, 3 -> 2; else -> -1 }
 
               private fun refresh() {
+                  if (mode <= 2) getSharedPreferences("ui", MODE_PRIVATE).edit().putInt("mode", mode).putString("dir", curDir).apply()
                   rows.clear()
                   tabs.forEachIndexed { i, b -> b.alpha = if (i == tabIdx()) 1f else 0.45f; b.setTypeface(null, if (i == tabIdx()) Typeface.BOLD else Typeface.NORMAL) }
                   when (mode) {
@@ -749,6 +772,11 @@ jobs:
                   }
               }
 
+              override fun onPause() {
+                  PlayerHolder.saveIndex()
+                  super.onPause()
+              }
+
               override fun onResume() {
                   super.onResume()
                   val u = pendingRingtone
@@ -874,6 +902,9 @@ jobs:
           import android.media.audiofx.Equalizer
           import androidx.media3.common.AudioAttributes
           import androidx.media3.common.C
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.Timeline
+          import org.json.JSONArray
           import androidx.media3.common.Player
           import androidx.media3.exoplayer.ExoPlayer
 
@@ -881,11 +912,13 @@ jobs:
               lateinit var p: ExoPlayer
               var eq: Equalizer? = null
               private lateinit var prefs: SharedPreferences
+              private lateinit var state: SharedPreferences
 
               fun init(ctx: Context) {
                   if (::p.isInitialized) return
                   val app = ctx.applicationContext
                   prefs = app.getSharedPreferences("eq", Context.MODE_PRIVATE)
+                  state = app.getSharedPreferences("state", Context.MODE_PRIVATE)
                   p = ExoPlayer.Builder(app)
                       .setAudioAttributes(
                           AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true
@@ -895,6 +928,11 @@ jobs:
                       .build()
                   p.addListener(object : Player.Listener {
                       override fun onAudioSessionIdChanged(audioSessionId: Int) { attachEq() }
+                      override fun onTimelineChanged(timeline: Timeline, reason: Int) { saveQueue() }
+                      override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) { saveIndex() }
+                      override fun onIsPlayingChanged(isPlaying: Boolean) { saveIndex() }
+                      override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) { saveIndex() }
+                      override fun onRepeatModeChanged(repeatMode: Int) { saveIndex() }
                   })
                   attachEq()
               }
@@ -917,6 +955,37 @@ jobs:
                   for (i in 0 until e.numberOfBands) ed.putInt("band$i", e.getBandLevel(i.toShort()).toInt())
                   ed.putBoolean("on", e.enabled).apply()
               }
+
+              // ---- last played song + queue (folder songs) remembered across app restarts
+              fun saveQueue() {
+                  if (!::state.isInitialized || p.mediaItemCount == 0) return
+                  val arr = JSONArray()
+                  for (i in 0 until p.mediaItemCount) arr.put(p.getMediaItemAt(i).mediaId)
+                  state.edit().putString("queue", arr.toString()).apply()
+                  saveIndex()
+              }
+
+              fun saveIndex() {
+                  if (!::state.isInitialized || p.mediaItemCount == 0) return
+                  state.edit()
+                      .putString("cur", p.currentMediaItem?.mediaId ?: "")
+                      .putLong("pos", p.currentPosition)
+                      .putBoolean("shuffle", p.shuffleModeEnabled)
+                      .putInt("repeat", p.repeatMode)
+                      .apply()
+              }
+
+              fun savedQueue(): List<String> {
+                  if (!::state.isInitialized) return emptyList()
+                  return try {
+                      val a = JSONArray(state.getString("queue", "[]") ?: "[]")
+                      List(a.length()) { a.getString(it) }
+                  } catch (_: Exception) { emptyList() }
+              }
+              fun savedCur(): String = if (::state.isInitialized) state.getString("cur", "") ?: "" else ""
+              fun savedPos(): Long = if (::state.isInitialized) state.getLong("pos", 0L) else 0L
+              fun savedShuffle(): Boolean = ::state.isInitialized && state.getBoolean("shuffle", false)
+              fun savedRepeat(): Int = if (::state.isInitialized) state.getInt("repeat", 0) else 0
           }
           ABH_EOF
           mkdir -p abh-build/app/src/main/java/com/abh/music
