@@ -201,13 +201,6 @@ jobs:
                           if (!tracking) seek.progress = p.currentPosition.toInt()
                           timeText.text = "${fmt(p.currentPosition)} / ${fmt(d)}"
                       }
-                      anim++
-                      playingText.text = when {
-                          p.isPlaying -> "♪ Playing" + ".".repeat(1 + (anim / 2) % 3)
-                          p.mediaItemCount > 0 -> "⏸ Paused"
-                          else -> ""
-                      }
-                      playingText.setTextColor(if (p.isPlaying) 0xFF2E7D32.toInt() else Color.GRAY)
                       if (p.isPlaying && ++tickCount % 10 == 0) PlayerHolder.saveIndex()
                       handler.postDelayed(this, 500)
                   }
@@ -389,7 +382,7 @@ jobs:
                   val p = PlayerHolder.p
                   nowText.text = p.mediaMetadata.title?.toString() ?: "Nothing playing"
                   btnPlay.text = if (p.isPlaying) "⏸" else "▶"
-                  queueText.text = if (p.mediaItemCount > 0) "☰  ${p.mediaItemCount} songs" else ""
+                  queueText.text = if (p.mediaItemCount > 0) "☰  ${p.currentMediaItemIndex + 1} / ${p.mediaItemCount} songs" else ""
               }
 
               private fun showQueue() {
