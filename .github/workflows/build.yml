@@ -162,6 +162,8 @@ jobs:
               private var tickCount = 0
               private var anim = 0
               private var started = false
+              private var loading = false
+              private var lastGen = -1L
               private var root = "/storage"
               private var curDir = "/storage"
               private var curPlaylist = ""
@@ -218,16 +220,28 @@ jobs:
               }
 
               // new / deleted songs (file manager, downloads...) -> list refresh
-              private fun reloadLibrary() {
-                  if (!started) return
-                  loadSongs()
-                  if (songs.isNotEmpty()) {
-                      val p = PlayerHolder.p
-                      for (i in p.mediaItemCount - 1 downTo 0) {
-                          if (!byPath.containsKey(p.getMediaItemAt(i).mediaId)) p.removeMediaItem(i)
+              private fun reloadLibrary(force: Boolean = false) {
+                  if (!started || loading) return
+                  val gen = currentGen()
+                  if (!force && gen != -1L && gen == lastGen) return // nothing changed -> no work, instant resume
+                  loading = true
+                  thread {
+                      val r = try { queryAll(true) } catch (_: Exception) { null }
+                      runOnUiThread {
+                          loading = false
+                          if (r != null) {
+                              lastGen = gen
+                              applySongs(r.first, r.second)
+                              if (songs.isNotEmpty()) {
+                                  val p = PlayerHolder.p
+                                  for (i in p.mediaItemCount - 1 downTo 0) {
+                                      if (!byPath.containsKey(p.getMediaItemAt(i).mediaId)) p.removeMediaItem(i)
+                                  }
+                              }
+                              refresh()
+                          }
                       }
                   }
-                  refresh()
               }
 
               // ---------------------------------------------------------------- UI
@@ -264,6 +278,7 @@ jobs:
                   restoreLast()
                   refresh()
                   started = true
+                  reloadLibrary(true)
                   try { contentResolver.registerContentObserver(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, true, mediaObserver) } catch (_: Exception) {}
                   try {
                       val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
@@ -477,7 +492,8 @@ jobs:
 
               // ---------------------------------------------------------------- data
 
-              private fun loadSongs() {
+              // MediaStore query (safe to run on a background thread)
+              private fun queryAll(checkExists: Boolean): Pair<List<Song>, List<String>> {
                   val list = ArrayList<Song>()
                   val stale = ArrayList<String>()
                   val proj = arrayOf(
@@ -490,11 +506,15 @@ jobs:
                   )?.use { c ->
                       while (c.moveToNext()) {
                           val path = c.getString(3) ?: continue
-                          if (!File(path).exists()) { stale.add(path); continue }
+                          if (checkExists && !File(path).exists()) { stale.add(path); continue }
                           list.add(Song(c.getLong(0), c.getString(1) ?: File(path).nameWithoutExtension,
                               c.getString(2) ?: "", path, c.getLong(4)))
                       }
                   }
+                  return Pair(list, stale)
+              }
+
+              private fun applySongs(list: List<Song>, stale: List<String>) {
                   if (stale.isNotEmpty()) {
                       try { MediaScannerConnection.scanFile(applicationContext, stale.toTypedArray(), null, null) } catch (_: Exception) {}
                   }
@@ -504,6 +524,16 @@ jobs:
                   if (!curDir.startsWith(root)) curDir = root
                   if (songs.none { it.folder == curDir || it.folder.startsWith("$curDir/") }) curDir = root
               }
+
+              // fast, on the UI thread: no per-file checks
+              private fun loadSongs() {
+                  val r = queryAll(false)
+                  applySongs(r.first, r.second)
+              }
+
+              private fun currentGen(): Long = try {
+                  if (Build.VERSION.SDK_INT >= 30) MediaStore.getGeneration(this, MediaStore.VOLUME_EXTERNAL) else -1L
+              } catch (_: Exception) { -1L }
 
               private fun restoreLast() {
                   val p = PlayerHolder.p
